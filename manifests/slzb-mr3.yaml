@@ -20,6 +20,7 @@ sdk_extension:
     version: 1.0.0
 
 add_components:
+- id: emlib_usart
 - id: xncp_core
   vendor: nabucasa
   package: xncp
