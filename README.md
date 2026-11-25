@@ -26,12 +26,19 @@ git clone https://github.com/NabuCasa/silabs-firmware-builder
 cd silabs-firmware-builder
 
 docker run --rm -v $(pwd):/repo ghcr.io/nabucasa/silabs-firmware-builder \
-    --manifest manifests/nabucasa/skyconnect_zigbee_ncp.yaml \
+    --manifest manifests/nabucasa/skyconnect/skyconnect_zigbee_ncp.yaml  \
     --output gbl \
     --output-dir artifacts
 ```
 
 Once the build is complete, the firmware will be in the `artifacts` directory.
+
+## Size limits
+Two optional `gbl` keys fail the build when an image does not fit:
+
+- **`max_app_end`:** the application, including its ECDSA or CRC32 signature, must end
+  at or below this address.
+- **`max_size`:** the largest allowed GBL file size in bytes.
 
 # Development
 ## Setting up Simplicity Studio (for development)

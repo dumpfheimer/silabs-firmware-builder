@@ -5,69 +5,29 @@ from __future__ import annotations
 import ast
 import json
 import pathlib
-import struct
-from typing import Any, BinaryIO
+from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from elftools.elf.elffile import ELFFile
 from pygbl import (
     GBL3Compression,
+    GBL3EraseProg,
+    GBL3Image,
+    GBL3Prog,
     build_application_gbl3,
     build_bootloader_gbl3,
+    read_application_properties,
     read_encryption_key,
 )
 
-
-def _jump_to_elf_symbol(file: BinaryIO, symbol_name: str) -> tuple[ELFFile, int, int]:
-    elf = ELFFile(file)
-
-    symtab = elf.get_section_by_name(".symtab")
-    symbols = symtab.get_symbol_by_name(symbol_name)
-
-    if symbols is None or len(symbols) != 1:
-        raise ValueError(f"Expected one symbol for {symbol_name!r}, got {symbols}")
-
-    symbol = symbols[0]
-    symbol_addr = symbol["st_value"]
-    symbol_size = symbol["st_size"]
-
-    for segment in elf.iter_segments():
-        if segment["p_type"] != "PT_LOAD":
-            continue
-
-        segment_start = segment["p_vaddr"]
-        segment_end = segment_start + segment["p_filesz"]
-
-        if segment_start <= symbol_addr < segment_end:
-            return (
-                elf,
-                symbol_addr - segment_start + segment["p_offset"],
-                symbol_size,
-            )
-
-    raise ValueError("Could not find segment")
-
-
-def read_elf_symbol(file: BinaryIO, symbol_name: str) -> bytes:
-    """
-    Read an ELF symbol.
-    """
-    _elf, offset, size = _jump_to_elf_symbol(file, symbol_name)
-
-    file.seek(offset)
-    return file.read(size)
-
-
-def modify_elf_symbol(file: BinaryIO, symbol_name: str, value: bytes) -> None:
-    """
-    Modify an ELF symbol.
-    """
-    _elf, offset, size = _jump_to_elf_symbol(file, symbol_name)
-    assert len(value) == size
-
-    file.seek(offset)
-    file.write(value)
+# `application_properties_t` in the SDK's `application_properties.h`
+APP_SIGNATURE_TYPE_OFFSET = 20
+APP_SIGNATURE_LOCATION_OFFSET = 24
+APP_SIGNATURE_SIZES = {
+    0: 0,  # APPLICATION_SIGNATURE_NONE
+    1 << 0: 64,  # APPLICATION_SIGNATURE_ECDSA_P256
+    1 << 1: 4,  # APPLICATION_SIGNATURE_CRC32
+}
 
 
 def parse_c_header_defines(file_content: str) -> dict[str, str]:
@@ -102,6 +62,90 @@ def resolve_key_path(
     return project_root / pathlib.Path(key.format(SDK_DIR=gsdk_path))
 
 
+def application_end(image: GBL3Image, app_properties: bytes) -> int:
+    """The address just past the last byte an application image writes to flash."""
+    end = max(
+        tag.address + len(tag.data)
+        for tag in image.tags
+        if isinstance(tag, (GBL3Prog, GBL3EraseProg))
+    )
+
+    signature_type = int.from_bytes(
+        app_properties[APP_SIGNATURE_TYPE_OFFSET : APP_SIGNATURE_TYPE_OFFSET + 4],
+        "little",
+    )
+    signature_location = int.from_bytes(
+        app_properties[
+            APP_SIGNATURE_LOCATION_OFFSET : APP_SIGNATURE_LOCATION_OFFSET + 4
+        ],
+        "little",
+    )
+
+    if signature_type not in APP_SIGNATURE_SIZES:
+        raise ValueError(f"Unknown application signature type {signature_type:#x}")
+
+    if signature_type != 0:
+        end = max(end, signature_location + APP_SIGNATURE_SIZES[signature_type])
+
+    return end
+
+
+def check_application_end(end: int, limit: int) -> None:
+    """Fail when an application writes past the `max_app_end` address."""
+    if end > limit:
+        raise ValueError(
+            f"Application ends at {end:#010x}, {end - limit} bytes past the"
+            f" `max_app_end` limit of {limit:#010x}"
+        )
+
+    print(
+        f"Application ends at {end:#010x}, {limit - end} bytes below {limit:#010x}",
+        flush=True,
+    )
+
+
+def check_gbl_size(name: str, data: bytes, limit: int | None) -> None:
+    """Fail when a serialized GBL is larger than `limit` bytes."""
+    if limit is None:
+        return
+
+    if len(data) > limit:
+        raise ValueError(
+            f"{name} is {len(data)} bytes, {len(data) - limit} bytes over the"
+            f" `max_size` limit of {limit} bytes"
+        )
+
+    print(f"{name} is {len(data)} bytes, {limit - len(data)} below {limit}", flush=True)
+
+
+def finalize_gbl(
+    image: GBL3Image,
+    gbl_metadata: dict[str, Any],
+    project_root: pathlib.Path,
+    gsdk_path: pathlib.Path,
+) -> bytes:
+    """Compress, encrypt and sign an image as the manifest says, then serialize it."""
+    # The order matters: compression only touches program data, encryption then wraps
+    # every tag but the header, and the signature covers the resulting ciphertext
+    if gbl_metadata.get("compression", None) is not None:
+        image = image.compress(GBL3Compression(gbl_metadata["compression"]))
+
+    if gbl_metadata.get("encrypt_key", None) is not None:
+        key_path = resolve_key_path(
+            gbl_metadata["encrypt_key"], project_root, gsdk_path
+        )
+        image = image.encrypt(read_encryption_key(key_path.read_text()))
+
+    if gbl_metadata.get("sign_key", None) is not None:
+        key_path = resolve_key_path(gbl_metadata["sign_key"], project_root, gsdk_path)
+        private_key = load_pem_private_key(key_path.read_bytes(), password=None)
+        assert isinstance(private_key, ec.EllipticCurvePrivateKey)
+        image = image.sign(private_key)
+
+    # `commander` pads its output to a 4 byte boundary
+    return image.serialize(block_size=4)
+
+
 def create_gbl(
     build_dir: pathlib.Path,
     project_root: pathlib.Path,
@@ -128,48 +172,26 @@ def create_gbl(
     if "ezsp_version" in gbl_dynamic:
         gbl_dynamic.remove("ezsp_version")
 
-        with elf.open("rb") as f:
-            # Try new SDK symbol name first, fall back to old
-            try:
-                ember_version = read_elf_symbol(f, "sl_zigbee_version")
-                version_symbol = "sl_zigbee_version"
-            except ValueError:
-                f.seek(0)
-                ember_version = read_elf_symbol(f, "emberVersion")
-                version_symbol = "emberVersion"
-
-        (
-            build,
-            major,
-            minor,
-            patch,
-            special,
-            version_type,
-            padding,
-        ) = struct.unpack(">HBBBBBB", ember_version)
-
-        # Look for overrides
-        xncp_config_h = parse_c_header_defines(
-            (project_root / "config/xncp_config.h").read_text()
+        zigbee_config_h = parse_c_header_defines(
+            (gsdk_path / "zigbee/stack/config/config.h").read_text()
         )
-        if xncp_config_h["XNCP_EZSP_VERSION_PATCH_NUM_OVERRIDE"] != 0xFF:
-            special = xncp_config_h["XNCP_EZSP_VERSION_PATCH_NUM_OVERRIDE"]
+        special_version = zigbee_config_h["SL_ZIGBEE_SPECIAL_VERSION"]
 
-            # Write the override back to the ELF
-            with elf.open("r+b") as f:
-                new_ember_version = struct.pack(
-                    ">HBBBBBB",
-                    build,
-                    major,
-                    minor,
-                    patch,
-                    special,
-                    version_type,
-                    padding,
-                )
-                modify_elf_symbol(f, version_symbol, new_ember_version)
+        # `ezsp_version.c` in the NCP applies the same override at compile time
+        xncp_config_path = project_root / "config/xncp_config.h"
+        if xncp_config_path.exists():
+            xncp_config_h = parse_c_header_defines(xncp_config_path.read_text())
+            if xncp_config_h["XNCP_EZSP_VERSION_PATCH_NUM_OVERRIDE"] != 0xFF:
+                special_version = xncp_config_h["XNCP_EZSP_VERSION_PATCH_NUM_OVERRIDE"]
 
-        metadata["ezsp_version"] = f"{major}.{minor}.{patch}.{special}"
+        metadata["ezsp_version"] = ".".join(
+            [
+                str(zigbee_config_h["SL_ZIGBEE_MAJOR_VERSION"]),
+                str(zigbee_config_h["SL_ZIGBEE_MINOR_VERSION"]),
+                str(zigbee_config_h["SL_ZIGBEE_PATCH_VERSION"]),
+                str(special_version),
+            ]
+        )
 
     if "cpc_version" in gbl_dynamic:
         gbl_dynamic.remove("cpc_version")
@@ -292,29 +314,18 @@ def create_gbl(
             image = build_application_gbl3(
                 f, metadata=metadata_json if gbl_metadata else None
             )
+
+            if "max_app_end" in gbl_metadata:
+                f.seek(0)
+                end = application_end(image, read_application_properties(f))
+                check_application_end(end, gbl_metadata["max_app_end"])
         else:
             image = build_bootloader_gbl3(
                 f, metadata=metadata_json if gbl_metadata else None
             )
 
-    # The order matters: compression only touches program data, encryption then wraps
-    # every tag but the header, and the signature covers the resulting ciphertext
-    if gbl_metadata.get("compression", None) is not None:
-        image = image.compress(GBL3Compression(gbl_metadata["compression"]))
-
-    if gbl_metadata.get("encrypt_key", None) is not None:
-        key_path = resolve_key_path(
-            gbl_metadata["encrypt_key"], project_root, gsdk_path
-        )
-        image = image.encrypt(read_encryption_key(key_path.read_text()))
-
-    if gbl_metadata.get("sign_key", None) is not None:
-        key_path = resolve_key_path(gbl_metadata["sign_key"], project_root, gsdk_path)
-        private_key = load_pem_private_key(key_path.read_bytes(), password=None)
-        assert isinstance(private_key, ec.EllipticCurvePrivateKey)
-        image = image.sign(private_key)
-
-    # `commander` pads its output to a 4 byte boundary
-    elf.with_suffix(".gbl").write_bytes(image.serialize(block_size=4))
+    gbl = finalize_gbl(image, gbl_metadata, project_root, gsdk_path)
+    check_gbl_size(elf.with_suffix(".gbl").name, gbl, gbl_metadata.get("max_size"))
+    elf.with_suffix(".gbl").write_bytes(gbl)
 
     return metadata
