@@ -65,6 +65,8 @@ typedef EmberMessageBuffer xncp_message_buffer_t;
 #define XNCP_FEATURE_RESTORE_ROUTE_TABLE   (1UL << 6)
 #define XNCP_FEATURE_TX_POWER_INFO         (1UL << 7)
 #define XNCP_FEATURE_COMBINED_SEND         (1UL << 8)
+// Fork-specific features start at bit 24 to stay clear of upstream's numbering
+#define XNCP_FEATURE_RETURN_HOP_FILTER     (1UL << 24)
 #define XNCP_FEATURE_LED_CONTROL           (1UL << 31)
 
 // Base command IDs (extensions define their own in separate headers)

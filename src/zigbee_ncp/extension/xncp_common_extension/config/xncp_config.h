@@ -23,6 +23,13 @@
 #define XNCP_MANUAL_SOURCE_ROUTE_TABLE_SIZE 200
 #endif
 
+// <o XNCP_RETURN_HOP_TABLE_SIZE> Return hop filter table size
+// <i> Number of devices whose route requests are filtered by last hop
+// <i> Default: 100
+#ifndef XNCP_RETURN_HOP_TABLE_SIZE
+#define XNCP_RETURN_HOP_TABLE_SIZE 100
+#endif
+
 // <s XNCP_MFG_MANUF_NAME> Manufacturer name override
 // <i> String returned for EZSP_MFG_STRING token override
 #ifndef XNCP_MFG_MANUF_NAME

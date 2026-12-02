@@ -52,6 +52,10 @@ template_contribution:
     value: XNCP_FEATURE_RESTORE_ROUTE_TABLE
   - name: xncp_feature
     value: XNCP_FEATURE_COMBINED_SEND
+  - name: xncp_feature
+    value: XNCP_FEATURE_RETURN_HOP_FILTER
+    condition:
+      - zigbee_packet_handoff
   - name: zigbee_af_callback
     value:
       callback_type: event_init

@@ -27,6 +27,9 @@ add_components:
 - id: xncp_common_commands
   vendor: nabucasa
   package: xncp_common
+# Lets the firmware look at every received frame before the stack does; used by
+# the return hop filter (XNCP_FEATURE_RETURN_HOP_FILTER)
+- id: zigbee_packet_handoff
 
 
 #slcp_defines:
@@ -50,6 +53,10 @@ c_defines:
   #XNCP_MFG_BOARD_NAME: '"Home Assistant Connect ZBT-2"'
   XNCP_BUILD_STRING: template:"{now:%Y%m%d%H%M}"
   XNCP_MANUAL_SOURCE_ROUTE_TABLE_SIZE: 200
+
+  # Hand only raw MAC frames to the return hop filter, not every layer
+  SL_ZIGBEE_AF_PLUGIN_PACKET_HANDOFF_ALLOW_ALL_PACKETS: 0
+  SL_ZIGBEE_AF_PLUGIN_PACKET_HANDOFF_ALLOW_RAW_MAC: 1
 
   SL_ZIGBEE_APS_UNICAST_MESSAGE_COUNT: 64
   SL_ZIGBEE_BINDING_TABLE_SIZE: 32

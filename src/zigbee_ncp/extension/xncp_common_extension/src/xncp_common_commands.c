@@ -22,6 +22,16 @@
 
 #include <string.h>
 
+#ifdef SL_COMPONENT_CATALOG_PRESENT
+#include "sl_component_catalog.h"
+#endif
+
+// The return hop filter needs the packet handoff component and the Simplicity
+// SDK stack API
+#if defined(STACK_TYPES_HEADER) && defined(SL_CATALOG_ZIGBEE_PACKET_HANDOFF_PRESENT)
+#define XNCP_RETURN_HOP_FILTER_PRESENT
+#endif
+
 #define BUILD_UINT16(low, high) (((uint16_t)(low)) | ((uint16_t)(high) << 8))
 
 #define XNCP_SEND_UNICAST_FLAG_EXTENDED_TIMEOUT (1 << 0)
@@ -48,6 +58,32 @@ typedef struct ManualSourceRoute {
 
 static ManualSourceRoute manual_source_routes[XNCP_MANUAL_SOURCE_ROUTE_TABLE_SIZE];
 
+#ifdef XNCP_RETURN_HOP_FILTER_PRESENT
+#define XNCP_RETURN_HOP_NONE 0xFFFF
+
+// "Route requests originated by `originator` are only heard when the copy was
+// transmitted by `hop`". The stack answers the cheapest copy it hears, so this
+// decides the last hop of the route the originator gets back to us.
+typedef struct ReturnHopFilter {
+  bool active;
+  uint16_t originator;
+  uint16_t hop;
+  uint16_t accepted;
+  uint16_t dropped;
+  uint16_t last_dropped_hop;
+} ReturnHopFilter;
+
+static ReturnHopFilter return_hop_filters[XNCP_RETURN_HOP_TABLE_SIZE];
+static uint8_t return_hop_filter_count = 0;
+
+// Internal stack function (stack/routing/zigbee/route-error.h)
+extern void sli_zigbee_send_route_error_payload(sl_802154_short_addr_t destination,
+                                                sl_802154_short_addr_t target,
+                                                uint8_t errorCode,
+                                                uint8_t *payload,
+                                                uint8_t payload_len);
+#endif
+
 // External references to EmberZNet internal tables
 extern sli_zigbee_route_table_entry_t sli_zigbee_route_table[];
 extern uint8_t sli_zigbee_route_table_size;
@@ -67,6 +103,11 @@ static bool handle_set_route_table_entry(xncp_context_t *ctx);
 static bool handle_get_route_table_entry(xncp_context_t *ctx);
 static bool handle_get_tx_power_info(xncp_context_t *ctx);
 static bool handle_send_unicast(xncp_context_t *ctx);
+#ifdef XNCP_RETURN_HOP_FILTER_PRESENT
+static bool handle_set_return_hop(xncp_context_t *ctx);
+static bool handle_get_return_hop(xncp_context_t *ctx);
+static bool handle_send_route_error(xncp_context_t *ctx);
+#endif
 
 //------------------------------------------------------------------------------
 // Command table
@@ -82,6 +123,11 @@ const xncp_command_def_t xncp_common_commands[] = {
     {0x0007, handle_get_route_table_entry},
     {0x0008, handle_get_tx_power_info},
     {0x0009, handle_send_unicast},
+#ifdef XNCP_RETURN_HOP_FILTER_PRESENT
+    {0x0F01, handle_set_return_hop},
+    {0x0F02, handle_get_return_hop},
+    {0x0F03, handle_send_route_error},
+#endif
     {0, NULL}  // sentinel
 };
 
@@ -96,6 +142,13 @@ void xncp_common_init(uint8_t init_level)
     for (uint8_t i = 0; i < XNCP_MANUAL_SOURCE_ROUTE_TABLE_SIZE; i++) {
         manual_source_routes[i].active = false;
     }
+
+#ifdef XNCP_RETURN_HOP_FILTER_PRESENT
+    for (uint8_t i = 0; i < XNCP_RETURN_HOP_TABLE_SIZE; i++) {
+        return_hop_filters[i].active = false;
+    }
+    return_hop_filter_count = 0;
+#endif
 }
 
 //------------------------------------------------------------------------------
@@ -536,3 +589,193 @@ static bool handle_send_unicast(xncp_context_t *ctx)
     *ctx->status = XNCP_STATUS_OK;
     return true;
 }
+//------------------------------------------------------------------------------
+// Return hop filter (XNCP_FEATURE_RETURN_HOP_FILTER)
+//------------------------------------------------------------------------------
+
+#ifdef XNCP_RETURN_HOP_FILTER_PRESENT
+
+static ReturnHopFilter* get_return_hop_filter(uint16_t originator)
+{
+    for (uint8_t i = 0; i < XNCP_RETURN_HOP_TABLE_SIZE; i++) {
+        if (return_hop_filters[i].active
+            && return_hop_filters[i].originator == originator) {
+            return &return_hop_filters[i];
+        }
+    }
+    return NULL;
+}
+
+// Called by the packet handoff component for every received frame, before the
+// stack processes it. Only raw MAC frames are looked at: the MAC source (the
+// device that transmitted this copy) is not available at the later stages.
+//
+// A route request is recognised from the unencrypted headers alone: a NWK
+// command frame broadcast to all routers (0xFFFC) with a radius above one.
+// The command id itself is encrypted at this stage. The other NWK commands
+// broadcast to 0xFFFC (link status, link power delta) are sent with radius 1.
+sl_zigbee_packet_action_t sl_zigbee_pre_incoming_packet_filter_cb(sl_zigbee_zigbee_packet_type_t packetType,
+                                                                  uint8_t *packetData,
+                                                                  uint8_t *size_p,
+                                                                  void *data,
+                                                                  uint8_t size_d)
+{
+    (void)data;
+    (void)size_d;
+
+    if ((packetType != SL_ZIGBEE_ZIGBEE_PACKET_TYPE_RAW_MAC)
+        || (return_hop_filter_count == 0)) {
+        return SL_ZIGBEE_ACCEPT_PACKET;
+    }
+
+    // MAC header (9 bytes with short addresses and PAN ID compression) followed
+    // by the fixed part of the NWK header (8 bytes)
+    if (*size_p < (9 + 8)) {
+        return SL_ZIGBEE_ACCEPT_PACKET;
+    }
+
+    uint16_t mac_fcf = BUILD_UINT16(packetData[0], packetData[1]);
+
+    // Data frame, PAN ID compression, short destination and source addresses
+    if (((mac_fcf & 0x0007) != 0x0001)
+        || ((mac_fcf & 0x0040) == 0)
+        || ((mac_fcf & 0x0C00) != 0x0800)
+        || ((mac_fcf & 0xC000) != 0x8000)) {
+        return SL_ZIGBEE_ACCEPT_PACKET;
+    }
+
+    // MAC broadcast
+    if (BUILD_UINT16(packetData[5], packetData[6]) != 0xFFFF) {
+        return SL_ZIGBEE_ACCEPT_PACKET;
+    }
+
+    uint16_t mac_source = BUILD_UINT16(packetData[7], packetData[8]);
+    const uint8_t *nwk = packetData + 9;
+    uint16_t nwk_fcf = BUILD_UINT16(nwk[0], nwk[1]);
+
+    // NWK command frame, broadcast to all routers, relayed further than one hop
+    if (((nwk_fcf & 0x0003) != 0x0001)
+        || (BUILD_UINT16(nwk[2], nwk[3]) != 0xFFFC)
+        || (nwk[6] <= 1)) {
+        return SL_ZIGBEE_ACCEPT_PACKET;
+    }
+
+    ReturnHopFilter *filter = get_return_hop_filter(BUILD_UINT16(nwk[4], nwk[5]));
+
+    if (filter == NULL) {
+        return SL_ZIGBEE_ACCEPT_PACKET;
+    }
+
+    if (mac_source == filter->hop) {
+        if (filter->accepted != 0xFFFF) {
+            filter->accepted++;
+        }
+        return SL_ZIGBEE_ACCEPT_PACKET;
+    }
+
+    if (filter->dropped != 0xFFFF) {
+        filter->dropped++;
+    }
+    filter->last_dropped_hop = mac_source;
+    return SL_ZIGBEE_DROP_PACKET;
+}
+
+// originator(2) + hop(2). A hop of 0xFFFF removes the filter; hop == originator
+// accepts only the copy received from the originator itself (direct return).
+static bool handle_set_return_hop(xncp_context_t *ctx)
+{
+    if (ctx->payload_length != 4) {
+        *ctx->status = XNCP_STATUS_BAD_ARGUMENT;
+        return true;
+    }
+
+    uint16_t originator = BUILD_UINT16(ctx->payload[0], ctx->payload[1]);
+    uint16_t hop = BUILD_UINT16(ctx->payload[2], ctx->payload[3]);
+    ReturnHopFilter *filter = get_return_hop_filter(originator);
+
+    if (hop == XNCP_RETURN_HOP_NONE) {
+        if (filter != NULL) {
+            filter->active = false;
+            return_hop_filter_count--;
+        }
+        *ctx->status = XNCP_STATUS_OK;
+        return true;
+    }
+
+    if (filter == NULL) {
+        for (uint8_t i = 0; i < XNCP_RETURN_HOP_TABLE_SIZE; i++) {
+            if (!return_hop_filters[i].active) {
+                filter = &return_hop_filters[i];
+                break;
+            }
+        }
+
+        // Table full
+        if (filter == NULL) {
+            *ctx->status = XNCP_STATUS_NOT_FOUND;
+            return true;
+        }
+
+        return_hop_filter_count++;
+    }
+
+    filter->originator = originator;
+    filter->hop = hop;
+    filter->accepted = 0;
+    filter->dropped = 0;
+    filter->last_dropped_hop = XNCP_RETURN_HOP_NONE;
+    filter->active = true;
+
+    *ctx->status = XNCP_STATUS_OK;
+    return true;
+}
+
+// originator(2) -> hop(2) + accepted(2) + dropped(2) + last_dropped_hop(2)
+static bool handle_get_return_hop(xncp_context_t *ctx)
+{
+    if (ctx->payload_length != 2) {
+        *ctx->status = XNCP_STATUS_BAD_ARGUMENT;
+        return true;
+    }
+
+    ReturnHopFilter *filter = get_return_hop_filter(BUILD_UINT16(ctx->payload[0], ctx->payload[1]));
+
+    if (filter == NULL) {
+        *ctx->status = XNCP_STATUS_NOT_FOUND;
+        return true;
+    }
+
+    const uint16_t values[] = {
+        filter->hop, filter->accepted, filter->dropped, filter->last_dropped_hop
+    };
+
+    for (uint8_t i = 0; i < 4; i++) {
+        ctx->reply[(*ctx->reply_length)++] = (uint8_t)((values[i] >> 0) & 0xFF);
+        ctx->reply[(*ctx->reply_length)++] = (uint8_t)((values[i] >> 8) & 0xFF);
+    }
+
+    *ctx->status = XNCP_STATUS_OK;
+    return true;
+}
+
+// destination(2) + target(2) + error_code(1): send a NWK network status
+// ("route error") command to `destination` about its route to `target`. A device
+// told that its route failed forgets it and searches again on its next send.
+static bool handle_send_route_error(xncp_context_t *ctx)
+{
+    if (ctx->payload_length != 5) {
+        *ctx->status = XNCP_STATUS_BAD_ARGUMENT;
+        return true;
+    }
+
+    sli_zigbee_send_route_error_payload(BUILD_UINT16(ctx->payload[0], ctx->payload[1]),
+                                        BUILD_UINT16(ctx->payload[2], ctx->payload[3]),
+                                        ctx->payload[4],
+                                        NULL,
+                                        0);
+
+    *ctx->status = XNCP_STATUS_OK;
+    return true;
+}
+
+#endif // XNCP_RETURN_HOP_FILTER_PRESENT
