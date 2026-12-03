@@ -56,6 +56,10 @@ template_contribution:
     value: XNCP_FEATURE_RETURN_HOP_FILTER
     condition:
       - zigbee_packet_handoff
+  - name: xncp_feature
+    value: XNCP_FEATURE_DENIED_RETURN_HOPS
+    condition:
+      - zigbee_packet_handoff
   - name: zigbee_af_callback
     value:
       callback_type: event_init

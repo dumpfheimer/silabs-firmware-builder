@@ -76,6 +76,18 @@ typedef struct ReturnHopFilter {
 static ReturnHopFilter return_hop_filters[XNCP_RETURN_HOP_TABLE_SIZE];
 static uint8_t return_hop_filter_count = 0;
 
+// "Route request copies transmitted by `hop` are not heard, whoever searches".
+// No device then gets a route back to us that ends with this hop. The hop's own
+// searches are still heard.
+typedef struct DeniedHop {
+  bool active;
+  uint16_t hop;
+  uint16_t dropped;
+} DeniedHop;
+
+static DeniedHop denied_hops[XNCP_DENIED_HOP_TABLE_SIZE];
+static uint8_t denied_hop_count = 0;
+
 // Internal stack function (stack/routing/zigbee/route-error.h)
 extern void sli_zigbee_send_route_error_payload(sl_802154_short_addr_t destination,
                                                 sl_802154_short_addr_t target,
@@ -106,6 +118,8 @@ static bool handle_send_unicast(xncp_context_t *ctx);
 #ifdef XNCP_RETURN_HOP_FILTER_PRESENT
 static bool handle_set_return_hop(xncp_context_t *ctx);
 static bool handle_get_return_hop(xncp_context_t *ctx);
+static bool handle_set_denied_hop(xncp_context_t *ctx);
+static bool handle_get_denied_hop(xncp_context_t *ctx);
 static bool handle_send_route_error(xncp_context_t *ctx);
 #endif
 
@@ -127,6 +141,8 @@ const xncp_command_def_t xncp_common_commands[] = {
     {0x0F01, handle_set_return_hop},
     {0x0F02, handle_get_return_hop},
     {0x0F03, handle_send_route_error},
+    {0x0F04, handle_set_denied_hop},
+    {0x0F05, handle_get_denied_hop},
 #endif
     {0, NULL}  // sentinel
 };
@@ -148,6 +164,10 @@ void xncp_common_init(uint8_t init_level)
         return_hop_filters[i].active = false;
     }
     return_hop_filter_count = 0;
+    for (uint8_t i = 0; i < XNCP_DENIED_HOP_TABLE_SIZE; i++) {
+        denied_hops[i].active = false;
+    }
+    denied_hop_count = 0;
 #endif
 }
 
@@ -606,6 +626,16 @@ static ReturnHopFilter* get_return_hop_filter(uint16_t originator)
     return NULL;
 }
 
+static DeniedHop* get_denied_hop(uint16_t hop)
+{
+    for (uint8_t i = 0; i < XNCP_DENIED_HOP_TABLE_SIZE; i++) {
+        if (denied_hops[i].active && denied_hops[i].hop == hop) {
+            return &denied_hops[i];
+        }
+    }
+    return NULL;
+}
+
 // Called by the packet handoff component for every received frame, before the
 // stack processes it. Only raw MAC frames are looked at: the MAC source (the
 // device that transmitted this copy) is not available at the later stages.
@@ -624,7 +654,7 @@ sl_zigbee_packet_action_t sl_zigbee_pre_incoming_packet_filter_cb(sl_zigbee_zigb
     (void)size_d;
 
     if ((packetType != SL_ZIGBEE_ZIGBEE_PACKET_TYPE_RAW_MAC)
-        || (return_hop_filter_count == 0)) {
+        || ((return_hop_filter_count == 0) && (denied_hop_count == 0))) {
         return SL_ZIGBEE_ACCEPT_PACKET;
     }
 
@@ -660,7 +690,22 @@ sl_zigbee_packet_action_t sl_zigbee_pre_incoming_packet_filter_cb(sl_zigbee_zigb
         return SL_ZIGBEE_ACCEPT_PACKET;
     }
 
-    ReturnHopFilter *filter = get_return_hop_filter(BUILD_UINT16(nwk[4], nwk[5]));
+    uint16_t originator = BUILD_UINT16(nwk[4], nwk[5]);
+
+    // A denied hop's copies of other devices' searches are not heard; its own
+    // search (it is the originator, not a hop) is
+    if ((denied_hop_count != 0) && (mac_source != originator)) {
+        DeniedHop *denied = get_denied_hop(mac_source);
+
+        if (denied != NULL) {
+            if (denied->dropped != 0xFFFF) {
+                denied->dropped++;
+            }
+            return SL_ZIGBEE_DROP_PACKET;
+        }
+    }
+
+    ReturnHopFilter *filter = get_return_hop_filter(originator);
 
     if (filter == NULL) {
         return SL_ZIGBEE_ACCEPT_PACKET;
@@ -753,6 +798,74 @@ static bool handle_get_return_hop(xncp_context_t *ctx)
         ctx->reply[(*ctx->reply_length)++] = (uint8_t)((values[i] >> 0) & 0xFF);
         ctx->reply[(*ctx->reply_length)++] = (uint8_t)((values[i] >> 8) & 0xFF);
     }
+
+    *ctx->status = XNCP_STATUS_OK;
+    return true;
+}
+
+// hop(2) + denied(1). denied != 0 adds the hop to the denied list (and resets
+// its counter), 0 removes it.
+static bool handle_set_denied_hop(xncp_context_t *ctx)
+{
+    if (ctx->payload_length != 3) {
+        *ctx->status = XNCP_STATUS_BAD_ARGUMENT;
+        return true;
+    }
+
+    uint16_t hop = BUILD_UINT16(ctx->payload[0], ctx->payload[1]);
+    DeniedHop *denied = get_denied_hop(hop);
+
+    if (ctx->payload[2] == 0) {
+        if (denied != NULL) {
+            denied->active = false;
+            denied_hop_count--;
+        }
+        *ctx->status = XNCP_STATUS_OK;
+        return true;
+    }
+
+    if (denied == NULL) {
+        for (uint8_t i = 0; i < XNCP_DENIED_HOP_TABLE_SIZE; i++) {
+            if (!denied_hops[i].active) {
+                denied = &denied_hops[i];
+                break;
+            }
+        }
+
+        // Table full
+        if (denied == NULL) {
+            *ctx->status = XNCP_STATUS_NOT_FOUND;
+            return true;
+        }
+
+        denied_hop_count++;
+    }
+
+    denied->hop = hop;
+    denied->dropped = 0;
+    denied->active = true;
+
+    *ctx->status = XNCP_STATUS_OK;
+    return true;
+}
+
+// hop(2) -> dropped(2)
+static bool handle_get_denied_hop(xncp_context_t *ctx)
+{
+    if (ctx->payload_length != 2) {
+        *ctx->status = XNCP_STATUS_BAD_ARGUMENT;
+        return true;
+    }
+
+    DeniedHop *denied = get_denied_hop(BUILD_UINT16(ctx->payload[0], ctx->payload[1]));
+
+    if (denied == NULL) {
+        *ctx->status = XNCP_STATUS_NOT_FOUND;
+        return true;
+    }
+
+    ctx->reply[(*ctx->reply_length)++] = (uint8_t)((denied->dropped >> 0) & 0xFF);
+    ctx->reply[(*ctx->reply_length)++] = (uint8_t)((denied->dropped >> 8) & 0xFF);
 
     *ctx->status = XNCP_STATUS_OK;
     return true;

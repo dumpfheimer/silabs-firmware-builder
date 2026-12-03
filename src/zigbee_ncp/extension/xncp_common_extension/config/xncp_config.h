@@ -30,6 +30,13 @@
 #define XNCP_RETURN_HOP_TABLE_SIZE 100
 #endif
 
+// <o XNCP_DENIED_HOP_TABLE_SIZE> Denied return hop table size
+// <i> Number of routers that are never accepted as the last hop of a return route
+// <i> Default: 50
+#ifndef XNCP_DENIED_HOP_TABLE_SIZE
+#define XNCP_DENIED_HOP_TABLE_SIZE 50
+#endif
+
 // <s XNCP_MFG_MANUF_NAME> Manufacturer name override
 // <i> String returned for EZSP_MFG_STRING token override
 #ifndef XNCP_MFG_MANUF_NAME
